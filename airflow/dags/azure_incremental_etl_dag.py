@@ -5,6 +5,7 @@ from airflow import DAG
 from airflow.decorators import task, task_group
 from airflow.providers.clickhousedb.hooks.clickhouse import ClickHouseHook
 from airflow.providers.common.sql.operators.sql import SQLExecuteQueryOperator
+from airflow.providers.common.sql.sensors.sql import SqlSensor
 
 CLICKHOUSE_CONN_ID = "clickhouse_default"
 
@@ -61,11 +62,29 @@ def load_data(table, view, columns, batch, rows_before):
 with DAG(
     dag_id="azure_incremental_etl_dag",
     default_args=default_args,
-    schedule_interval="@hourly",
+    schedule_interval=None,
     catchup=False,
     max_active_runs=1,
     tags=["clickhouse", "azure", "lab8"],
 ) as dag:
+
+    wait_for_new_raw_data = SqlSensor(
+        task_id="wait_for_new_raw_data",
+        conn_id=CLICKHOUSE_CONN_ID,
+        sql="""
+            SELECT 1
+            FROM staging.azure_raw
+            WHERE record_inserted_at > greatest(
+                (SELECT max(raw_record_inserted_at) FROM storage.azure_clean),
+                (SELECT max(raw_record_inserted_at) FROM staging.azure_errors)
+            )
+            LIMIT 1
+        """,
+        mode="reschedule",
+        poke_interval=10,
+        timeout=30,
+        soft_fail=True,
+    )
 
     # обе ветки получают одни и те же границы пачки через XCom
     @task_group(group_id="load_group")
@@ -129,5 +148,6 @@ with DAG(
         logging.info(f"Загрузка завершена: {summary}")
 
     valid, errors, batch = load_group()
+    wait_for_new_raw_data >> batch
     summary = check_results(valid, errors, batch)
     notify(summary)
