@@ -50,7 +50,7 @@ with DAG(
             LIMIT 1
         """,
         mode="reschedule",
-        poke_interval=5,
+        poke_interval=10,
         timeout=15,
         soft_fail=True,
         retries=1,
