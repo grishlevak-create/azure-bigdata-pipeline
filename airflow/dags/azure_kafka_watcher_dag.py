@@ -4,7 +4,8 @@ from airflow import DAG
 from airflow.operators.trigger_dagrun import TriggerDagRunOperator
 from airflow.providers.apache.kafka.operators.consume import ConsumeFromTopicOperator
 from airflow.providers.apache.kafka.sensors.kafka import AwaitMessageSensor
-from airflow.providers.common.sql.sensors.sql import SqlSensor
+from airflow.decorators import task
+from airflow.providers.clickhousedb.hooks.clickhouse import ClickHouseHook
 
 
 with DAG(
@@ -34,29 +35,28 @@ with DAG(
         topics=["azure_stream"],
         apply_function="azure_kafka_callbacks.ignore_message",
         commit_cadence="end_of_operator",
-        max_messages=500000,
+        max_messages=10000,
         max_batch_size=1000,
         poll_timeout=10.0,
     )
 
-    # проверяем наличие необработанных данных в RAW
-    check_new_raw_data = SqlSensor(
-        task_id="check_new_raw_data",
-        conn_id="clickhouse_default",
-        sql="""
+    # пропускаем запуск ETL, если в RAW нет новых записей
+    @task.branch(retries=1, retry_delay=timedelta(seconds=15))
+    def check_new_raw_data():
+        hook = ClickHouseHook(clickhouse_conn_id="clickhouse_default")
+        new_data = hook.get_first("""
             SELECT 1
             FROM staging.azure_raw
-            WHERE record_inserted_at > '{{ var.value.get("azure_last_raw_time", "1970-01-01 03:00:00.000") }}'
+            WHERE record_inserted_at > greatest(
+                (SELECT max(raw_record_inserted_at) FROM storage.azure_clean),
+                (SELECT max(raw_record_inserted_at) FROM staging.azure_errors)
+            )
             LIMIT 1
-        """,
-        mode="reschedule",
-        poke_interval=10,
-        timeout=15,
-        soft_fail=True,
-        retries=1,
-        retry_delay=timedelta(seconds=15),
-    )
-    
+        """)
+        if new_data:
+            return "trigger_incremental_etl_dag"
+        return None
+
     # запускаем ETL и асинхронно ждём его завершения
     trigger_etl_dag = TriggerDagRunOperator(
         task_id="trigger_incremental_etl_dag",
@@ -66,4 +66,4 @@ with DAG(
         deferrable=True,
     )
 
-    wait_for_kafka_stream >> consume_microbatch >> check_new_raw_data >> trigger_etl_dag
+    wait_for_kafka_stream >> consume_microbatch >> check_new_raw_data() >> trigger_etl_dag
