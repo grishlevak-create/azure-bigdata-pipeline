@@ -1,13 +1,11 @@
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from airflow import DAG
+from airflow.decorators import task
 from airflow.operators.trigger_dagrun import TriggerDagRunOperator
 from airflow.providers.apache.kafka.operators.consume import ConsumeFromTopicOperator
 from airflow.providers.apache.kafka.sensors.kafka import AwaitMessageSensor
-from airflow.decorators import task
 from airflow.providers.clickhousedb.hooks.clickhouse import ClickHouseHook
-from airflow.models.dagrun import DagRun
-from airflow.utils.state import DagRunState
 
 
 with DAG(
@@ -38,12 +36,11 @@ with DAG(
         apply_function="azure_kafka_callbacks.ignore_message",
         commit_cadence="end_of_operator",
         max_messages=10000,
-        max_batch_size=1000,
+        max_batch_size=10000,
         poll_timeout=10.0,
     )
 
-    # пропускаем запуск ETL, если в RAW нет новых записей
-    @task.branch(retries=1, retry_delay=timedelta(seconds=15))
+    @task.branch
     def check_new_raw_data():
         hook = ClickHouseHook(clickhouse_conn_id="clickhouse_default")
         new_data = hook.get_first("""
@@ -55,15 +52,17 @@ with DAG(
             )
             LIMIT 1
         """)
-        if new_data and not DagRun.find(dag_id="azure_incremental_etl_dag", state=DagRunState.QUEUED):
+        if new_data:
             return "trigger_incremental_etl_dag"
         return None
 
-        # запускаем ETL без ожидания завершения
+    # запускаем ETL и асинхронно ждём его завершения
     trigger_etl_dag = TriggerDagRunOperator(
         task_id="trigger_incremental_etl_dag",
         trigger_dag_id="azure_incremental_etl_dag",
-        wait_for_completion=False,
+        wait_for_completion=True,
+        poke_interval=1,
+        deferrable=True,
     )
 
     wait_for_kafka_stream >> consume_microbatch >> check_new_raw_data() >> trigger_etl_dag
