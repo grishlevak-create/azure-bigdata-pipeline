@@ -1,9 +1,10 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from airflow import DAG
 from airflow.operators.trigger_dagrun import TriggerDagRunOperator
 from airflow.providers.apache.kafka.operators.consume import ConsumeFromTopicOperator
 from airflow.providers.apache.kafka.sensors.kafka import AwaitMessageSensor
+from airflow.providers.common.sql.sensors.sql import SqlSensor
 
 
 with DAG(
@@ -38,6 +39,24 @@ with DAG(
         poll_timeout=10.0,
     )
 
+    # проверяем наличие необработанных данных в RAW
+    check_new_raw_data = SqlSensor(
+        task_id="check_new_raw_data",
+        conn_id="clickhouse_default",
+        sql="""
+            SELECT 1
+            FROM staging.azure_raw
+            WHERE record_inserted_at > '{{ var.value.get("azure_last_raw_time", "1970-01-01 03:00:00.000") }}'
+            LIMIT 1
+        """,
+        mode="reschedule",
+        poke_interval=5,
+        timeout=15,
+        soft_fail=True,
+        retries=1,
+        retry_delay=timedelta(seconds=15),
+    )
+    
     # запускаем ETL и асинхронно ждём его завершения
     trigger_etl_dag = TriggerDagRunOperator(
         task_id="trigger_incremental_etl_dag",
@@ -47,4 +66,4 @@ with DAG(
         deferrable=True,
     )
 
-    wait_for_kafka_stream >> consume_microbatch >> trigger_etl_dag
+    wait_for_kafka_stream >> consume_microbatch >> check_new_raw_data >> trigger_etl_dag
