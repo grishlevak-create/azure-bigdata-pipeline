@@ -75,6 +75,27 @@ SETTINGS
 -- 3. materialized view Kafka → RAW
 CREATE MATERIALIZED VIEW staging.mv_azure_kafka
 TO staging.azure_raw
+(
+    datetime Nullable(String),
+    machineID Nullable(String),
+    volt Nullable(String),
+    rotate Nullable(String),
+    pressure Nullable(String),
+    vibration Nullable(String),
+    model Nullable(String),
+    age Nullable(String),
+    comp Nullable(String),
+    failure Nullable(String),
+    label Nullable(String),
+
+    _message_timestamp Nullable(DateTime64(3, 'Europe/Moscow')),
+    record_inserted_at DateTime64(3, 'Europe/Moscow'),
+    _topic LowCardinality(String),
+    _partition UInt64,
+    _offset UInt64,
+    _error Nullable(String),
+    _raw_message Nullable(String)
+)
 AS
 SELECT
     datetime,
@@ -309,15 +330,56 @@ SELECT
             OR toUInt8OrNull(label) > 4, 'bad_label',
 
         (failure, toUInt8OrNull(label)) NOT IN (
+            ('regular',0), ('comp1',1), ('comp2',2),
+            ('comp3',3), ('comp4',4)
+        ), 'failure_label_mismatch',
+
+        'unknown'
+    ) AS error_reason
+FROM q0 az
+WHERE (
+       az._error IS NOT NULL
+
+    OR toDateTimeOrNull(az.datetime) IS NULL
+
+    OR toUInt8OrNull(az.machineID) IS NULL
+    OR toUInt8OrNull(az.machineID) NOT BETWEEN 1 AND 100
+
+    OR toFloat64OrNull(az.volt) IS NULL
+    OR NOT isFinite(toFloat64OrNull(az.volt))
+    OR toFloat64OrNull(az.volt) < 0
+
+    OR toFloat64OrNull(az.rotate) IS NULL
+    OR NOT isFinite(toFloat64OrNull(az.rotate))
+    OR toFloat64OrNull(az.rotate) < 0
+
+    OR toFloat64OrNull(az.pressure) IS NULL
+    OR NOT isFinite(toFloat64OrNull(az.pressure))
+    OR toFloat64OrNull(az.pressure) < 0
+
+    OR toFloat64OrNull(az.vibration) IS NULL
+    OR NOT isFinite(toFloat64OrNull(az.vibration))
+    OR toFloat64OrNull(az.vibration) < 0
+
+    OR az.model IS NULL
+    OR az.model NOT IN ('model1','model2','model3','model4')
+
+    OR toUInt8OrNull(az.age) IS NULL
+
+    OR az.comp IS NULL
+    OR az.comp NOT IN ('nomaint','comp1','comp2','comp3','comp4')
+
+    OR az.failure IS NULL
+    OR az.failure NOT IN ('regular','comp1','comp2','comp3','comp4')
+
+    OR toUInt8OrNull(az.label) IS NULL
+    OR toUInt8OrNull(az.label) > 4
+
+    OR (az.failure, toUInt8OrNull(az.label)) NOT IN (
         ('regular',0), ('comp1',1), ('comp2',2),
         ('comp3',3), ('comp4',4)
-    ), 'failure_label_mismatch',
-
-        'valid'
-    ) AS error_reason
-
-FROM q0
-WHERE error_reason != 'valid';
+    )
+);
 
 -- Storage
 
@@ -379,6 +441,16 @@ ORDER BY (machineID, event_date);
 
 CREATE MATERIALIZED VIEW data_marts.mv_azure_daily_stats
 TO data_marts.azure_daily_stats
+(
+    event_date Date,
+    machineID UInt8,
+    events_cnt AggregateFunction(count),
+    failure_cnt AggregateFunction(sum, UInt8),
+    vibration_avg AggregateFunction(avg, Float64),
+    vibration_min AggregateFunction(min, Float64),
+    vibration_max AggregateFunction(max, Float64),
+    vibration_p95 AggregateFunction(quantileTDigest(0.95), Float64)
+)
 AS
 SELECT
     toDate(datetime) AS event_date,
@@ -393,6 +465,16 @@ FROM storage.azure_clean
 GROUP BY event_date, machineID;
 
 CREATE VIEW data_marts.azure_daily_stats_view
+(
+    event_date Date,
+    machineID UInt8,
+    events_count UInt64,
+    failure_count UInt64,
+    avg_vibration Float64,
+    min_vibration Float64,
+    max_vibration Float64,
+    p95_vibration Float32
+)
 AS
 SELECT
     event_date,
