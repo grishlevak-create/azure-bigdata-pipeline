@@ -35,7 +35,7 @@ with DAG(
         topics=["azure_stream"],
         apply_function="azure_kafka_callbacks.ignore_message",
         commit_cadence="end_of_operator",
-        max_messages=10000,
+        max_messages=100000,
         max_batch_size=10000,
         poll_timeout=10.0,
     )
